@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "A Tamagotchi whose life is an LMS key: 1,024 one-time signatures, then it dies."
 license = "MIT"
+repository = "https://github.com/pqcnerd/mortal-pets"
 readme = "README.md"
 keywords = ["lms", "hash-based-signatures", "post-quantum", "tamagotchi", "rfc8554"]
 categories = ["command-line-utilities", "cryptography", "games"]

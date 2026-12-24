@@ -27,7 +27,10 @@ usage: mortal-pet [--home DIR] [--pet NAME] <command>
   list                       every pet there has been
 
   backup [FILE]              copy its key file somewhere safe
-  restore [FILE]             put a copy back
+  restore [FILE] [--skip N]  put a copy back; --skip gives up N moments first
+
+  publish [FILE]             write its public record out as one file
+  witness <FILE> [--as NAME] take in a published record, yours or anyone's
 
   twin                       what a stranger could do with the public record
   twin <deed ..>             do it
@@ -105,7 +108,9 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         "log" => log(&pet()?, &words, paint),
         "verify" => verify(&pet()?, paint),
         "backup" => backup(&pet()?, words.first().map(Path::new)),
-        "restore" => restore(&pet()?, words.first().map(Path::new)),
+        "restore" => restore(&pet()?, &words),
+        "publish" => publish(&pet()?, words.first().map(Path::new)),
+        "witness" => witness(&home, &words, paint),
         "twin" => twin(&pet()?, &words, paint),
         "export" => export(&pet()?, &words),
         other => fail(format!("unknown command {other}; try --help")),
@@ -176,7 +181,7 @@ fn care(pet: &Pet, verb: &str, words: &[String], paint: Paint) -> Result<ExitCod
             Ok(ExitCode::FAILURE)
         }
         Err(Error::Gone) => {
-            println!("\n  {name}'s key file is gone. Without it, nothing can be signed.\n");
+            println!("\n  There is no key for {name} here. Without one, nothing can be signed.\n");
             Ok(ExitCode::FAILURE)
         }
         Err(err) => Err(err),
@@ -196,7 +201,7 @@ fn list(home: &Home, paint: Paint) -> Result<ExitCode> {
         let state = match Life::of(pet.key().ok().flatten().as_ref()) {
             Life::Alive { spent, .. } => format!("{} of {} moments lived", grouped(spent), grouped(total)),
             Life::Dead => format!("lived all {} moments", grouped(total)),
-            Life::Gone => "key missing".to_string(),
+            Life::Gone => format!("no key here, {} on record", plural(record_len(&pet), "moment")),
         };
         println!(
             "  {:<16}  born {}  {}",
@@ -207,6 +212,11 @@ fn list(home: &Home, paint: Paint) -> Result<ExitCode> {
     }
     println!();
     Ok(ExitCode::SUCCESS)
+}
+
+fn record_len(pet: &Pet) -> u32 {
+    let text = pet.moments_text().unwrap_or_default();
+    text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).count() as u32
 }
 
 fn log(pet: &Pet, words: &[String], paint: Paint) -> Result<ExitCode> {
@@ -268,11 +278,96 @@ fn backup(pet: &Pet, to: Option<&Path>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn restore(pet: &Pet, from: Option<&Path>) -> Result<ExitCode> {
+fn restore(pet: &Pet, words: &[String]) -> Result<ExitCode> {
     let name = pet.birth()?.name;
-    let (path, next) = pet.restore(from)?;
+    let mut from = None;
+    let mut skip = 0;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--skip" => match words.next().and_then(|n| n.parse().ok()) {
+                Some(n) => skip = n,
+                None => return fail("--skip needs a number of moments"),
+            },
+            path => from = Some(Path::new(path)),
+        }
+    }
+    let (path, next) = pet.restore_skipping(from, skip)?;
     println!("\n  Restored {name}'s key from {}", path.display());
-    println!("  It is as it was after {}.\n", plural(next, "moment"));
+    match skip {
+        0 => println!("  It is as it was after {}.\n", plural(next, "moment")),
+        _ => {
+            println!(
+                "  {} given up unlived. It carries on from leaf {next}.",
+                capitalise(&plural(skip, "moment"))
+            );
+            println!("  If more than {skip} were lived since that copy was made, this was not enough.\n");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn publish(pet: &Pet, to: Option<&Path>) -> Result<ExitCode> {
+    let name = pet.birth()?.name;
+    let slug = pet.dir().file_name().and_then(|name| name.to_str()).unwrap_or("pet").to_string();
+    let to = to.map_or_else(|| PathBuf::from(format!("{slug}.petlog")), Path::to_path_buf);
+    let published = pet.published()?;
+    std::fs::write(&to, &published).map_err(|err| Error::Io(to.clone(), err))?;
+    let moments = published.lines().skip_while(|line| *line != "---").count().saturating_sub(1);
+    println!("\n  {name}'s public key and {}:", plural(moments as u32, "signed moment"));
+    println!("  {}\n", to.display());
+    println!(
+        "  There is nothing secret in it. Anyone can check it with:  mortal-pet witness {}\n",
+        to.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn witness(home: &Home, words: &[String], paint: Paint) -> Result<ExitCode> {
+    let mut from = None;
+    let mut local = None;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--as" => local = Some(words.next().ok_or(Error::Other("--as needs a name".into()))?.as_str()),
+            path => from = Some(PathBuf::from(path)),
+        }
+    }
+    let Some(from) = from else { return fail("witness needs a published record: mortal-pet witness <FILE>") };
+    let published = std::fs::read_to_string(&from).map_err(|err| Error::Io(from.clone(), err))?;
+    let (pet, outcome) = home.witness(&published, local)?;
+
+    let record = Record::read(&pet)?;
+    let name = &record.birth.name;
+    println!();
+    match outcome.newcomer {
+        true => println!("  {name} is known here now, by its public record. Its key is somewhere else."),
+        false => println!("  Compared with what was already known of {name}."),
+    }
+    println!(
+        "  {} new to this copy of the record, {} already in it.",
+        plural(outcome.added as u32, "line"),
+        grouped(outcome.known as u32)
+    );
+    if outcome.skipped > 0 {
+        println!("  {} too long to be moments, and left out.", plural(outcome.skipped as u32, "line"));
+    }
+    let (contested, rejected) = (record.contested().len(), record.count(Verdict::Rejected));
+    println!();
+    println!("  {:>5}  authentic", grouped(record.count(Verdict::Authentic) as u32));
+    if contested > 0 {
+        println!(
+            "  {:>5}  {}, across {}",
+            grouped(record.count(Verdict::Contested) as u32),
+            paint.red("contested"),
+            plural(contested as u32, "leaf")
+        );
+    }
+    if rejected > 0 {
+        println!("  {:>5}  {}", grouped(rejected as u32), paint.red("rejected"));
+    }
+    let slug = pet.dir().file_name().and_then(|name| name.to_str()).unwrap_or("pet").to_string();
+    println!("\n  Look closer with:  mortal-pet --pet {slug} status | log | verify | twin\n");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -363,7 +458,11 @@ fn twin(pet: &Pet, words: &[String], paint: Paint) -> Result<ExitCode> {
         (tried.max(1) as f64).log2()
     );
     println!("  {:>5}  {:<16}  {}", sig.q, render::stamp(moment.time), paint.red(&moment.deed));
+
     println!("\n  It is in the record now, and its signature verifies. {name} never did this.\n");
+    if pet.key()?.is_none() {
+        println!("  To pass this copy of the record on:  mortal-pet publish\n");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -402,7 +501,7 @@ fn export(pet: &Pet, words: &[String]) -> Result<ExitCode> {
         ("hss.sig", sig.to_hss_bytes()),
     ];
     std::fs::create_dir_all(&dir).map_err(|err| Error::Io(dir.clone(), err))?;
-    println!("\n  Entry {number}: leaf {}, \"{}\"\n", sig.q, entry.moment.deed);
+    println!("\n  Entry {number}: leaf {}, \"{}\"\n", sig.q, render::shown(&entry.moment.deed));
     for (suffix, bytes) in files {
         let path = dir.join(format!("{slug}-{number}.{suffix}"));
         std::fs::write(&path, &bytes).map_err(|err| Error::Io(path.clone(), err))?;
@@ -471,7 +570,7 @@ fn play(pet: &Pet, paint: Paint) -> Result<ExitCode> {
             Ok(lived) if lived.left == 0 => format!("{name} was {deed}. That was its last moment."),
             Ok(lived) => format!("{name} was {deed}. Leaf {} is spent.", lived.leaf),
             Err(Error::Dead) => format!("{name} has no moments left."),
-            Err(Error::Gone) => format!("{name}'s key file is gone."),
+            Err(Error::Gone) => format!("There is no key for {name} here."),
             Err(err) => err.to_string(),
         };
     }

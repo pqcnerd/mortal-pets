@@ -129,10 +129,6 @@ fn grave() -> Vec<String> {
     ["   ___   ", "  /   \\  ", " | RIP | ", " |     | ", "_|_____|_"].map(String::from).to_vec()
 }
 
-fn absence() -> Vec<String> {
-    ["         ", "         ", "    ?    ", "         ", " . . . . "].map(String::from).to_vec()
-}
-
 /// A pet, its key (if it still has one), its record, and the time.
 pub struct View<'a> {
     pub record: &'a Record,
@@ -208,7 +204,12 @@ pub fn status_sized(view: &View, paint: Paint, blink: bool, map: bool) -> String
             .map(|line| paint.fg(look.tint, line))
             .collect(),
         Life::Dead => grave().iter().map(|line| paint.dim(line)).collect(),
-        Life::Gone => absence().iter().map(|line| paint.dim(line)).collect(),
+        Life::Gone => {
+            // No key here, but the face comes from the public key and the mood
+            // from the record, so the pet can be drawn as the world sees it.
+            let stage = Stage::of(view.spent().min(total - 1), total);
+            creature(look, stage, view.face(&wellbeing), false).iter().map(|line| paint.dim(line)).collect()
+        }
     };
     // Same key, same face. The twin shows up the moment a leaf has signed twice.
     let twin: Vec<String> = match contested.is_empty() {
@@ -232,7 +233,7 @@ pub fn status_sized(view: &View, paint: Paint, blink: bool, map: bool) -> String
             let died = record.last_time().map_or_else(|| "?".to_string(), date);
             format!("{born} to {died} · key {key_id}")
         }
-        Life::Gone => format!("missing · born {born} · key {key_id}"),
+        Life::Gone => format!("no key here · born {born} · key {key_id}"),
     };
     let count = match life {
         Life::Alive { spent, left } => format!(
@@ -289,8 +290,8 @@ fn narration(view: &View, wellbeing: &Wellbeing, contested: &[u32]) -> Vec<Strin
             lines.push("The key is spent. Nothing more can be signed in its name.".to_string());
         }
         Life::Gone => {
-            lines.push(format!("{name}'s key file is gone, and its remaining moments went with it."));
-            lines.push("What it already did can still be verified.".to_string());
+            lines.push(format!("There is no key for {name} here, so nothing new can be signed."));
+            lines.push("Everything in its record can still be read and checked.".to_string());
         }
         Life::Alive { left, .. } => {
             let forgotten = view.forgotten();
@@ -469,13 +470,13 @@ pub fn log_header(paint: Paint) -> String {
 
 /// How wide the deed column must be for the verdicts after it to line up.
 pub fn deed_width<'a>(entries: impl Iterator<Item = &'a Entry>) -> usize {
-    entries.map(|entry| entry.moment.deed.chars().count()).max().unwrap_or(0).min(48)
+    entries.map(|entry| shown(&entry.moment.deed).chars().count()).max().unwrap_or(0).min(48)
 }
 
 pub fn log_line(number: usize, entry: &Entry, width: usize, paint: Paint) -> String {
     let leaf = entry.leaf.map_or_else(|| "?".to_string(), |leaf| leaf.to_string());
     let when = stamp(entry.moment.time);
-    let deed = &entry.moment.deed;
+    let deed = shown(&entry.moment.deed);
     match entry.verdict {
         Verdict::Authentic => format!("  {number:>5}  {leaf:>5}  {when:<16}  {deed}\n"),
         Verdict::Contested => {
@@ -486,6 +487,25 @@ pub fn log_line(number: usize, entry: &Entry, width: usize, paint: Paint) -> Str
             format!("{}  {}\n", paint.dim(&line), paint.red("rejected"))
         }
     }
+}
+
+/// Text from the record, made safe to print.
+///
+/// The record is public and anyone can write to it, so a deed is untrusted input
+/// even when its signature verifies. Control characters and the Unicode marks
+/// that reorder text are replaced, and anything overlong is cut.
+pub fn shown(text: &str) -> String {
+    const LIMIT: usize = crate::pet::MAX_DEED_LEN;
+    let unsafe_to_print = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let mut out: String =
+        text.chars().take(LIMIT).map(|c| if unsafe_to_print(c) { '?' } else { c }).collect();
+    if text.chars().nth(LIMIT).is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// `1024` as `1,024`.
@@ -590,6 +610,15 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_text_cannot_drive_the_terminal() {
+        assert_eq!(shown("fed strawberries"), "fed strawberries");
+        assert_eq!(shown("fed\x1b[2J\x07 \u{202e}evil"), "fed?[2J? ?evil");
+        let long = "x".repeat(500);
+        assert_eq!(shown(&long).chars().count(), crate::pet::MAX_DEED_LEN + 1);
+        assert!(shown(&long).ends_with('…'));
+    }
+
+    #[test]
     fn art_is_always_the_same_size() {
         for id0 in 0..4u8 {
             let look = Look::of(&[id0; 16]);
@@ -605,9 +634,8 @@ mod tests {
                 }
             }
         }
-        for art in [grave(), absence()] {
-            assert_eq!(art.len(), ART_HEIGHT);
-            assert!(art.iter().all(|line| line.chars().count() == ART_WIDTH), "{art:?}");
-        }
+        let art = grave();
+        assert_eq!(art.len(), ART_HEIGHT);
+        assert!(art.iter().all(|line| line.chars().count() == ART_WIDTH), "{art:?}");
     }
 }

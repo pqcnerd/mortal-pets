@@ -17,7 +17,8 @@ pub enum Life {
     },
     /// Every leaf is spent.
     Dead,
-    /// The key file is missing. The record remains.
+    /// There is no key file here: it was lost, or this is somebody else's pet,
+    /// known only by its public record.
     Gone,
 }
 

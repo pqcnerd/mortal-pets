@@ -119,3 +119,53 @@ fn several_pets() {
     let (_, output) = run(&home, &["frobnicate"]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn a_record_travels_and_a_stranger_forges_from_it() {
+    let (_, owner) = common::home("cli-owner");
+    let (_, stranger) = common::home("cli-stranger");
+    ok(&owner, &["hatch", "Dot", "--mayfly"]);
+    ok(&owner, &["backup"]);
+    for place in ["north", "south", "east", "west", "home"] {
+        ok(&owner, &["walk", place]);
+        ok(&owner, &["restore"]);
+    }
+    let file = owner.join("dot.petlog");
+    let published = ok(&owner, &["publish", file.to_str().unwrap()]);
+    assert!(published.contains("5 signed moments"), "{published}");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("seed"));
+
+    let seen = ok(&stranger, &["witness", file.to_str().unwrap()]);
+    assert!(seen.contains("Dot is known here now"), "{seen}");
+    assert!(seen.contains("contested, across 1 leaf"), "{seen}");
+    assert!(ok(&stranger, &[]).contains("There is no key for Dot here"));
+    let (text, output) = run(&stranger, &["feed"]);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+
+    assert!(ok(&stranger, &["twin", "bit", "the", "mail", "carrier"]).contains("no private key"));
+    let back = stranger.join("back.petlog");
+    ok(&stranger, &["publish", back.to_str().unwrap()]);
+    let merged = ok(&owner, &["witness", back.to_str().unwrap()]);
+    assert!(merged.contains("1 line new to this copy"), "{merged}");
+    assert!(ok(&owner, &["log"]).contains("bit the mail carrier"));
+
+    let (text, output) = run(&stranger, &["witness"]);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+}
+
+#[test]
+fn restore_with_a_margin() {
+    let (_, home) = common::home("cli-margin");
+    ok(&home, &["hatch", "Dot", "--mayfly"]);
+    ok(&home, &["backup"]);
+    ok(&home, &["feed"]);
+    ok(&home, &["feed"]);
+    let restored = ok(&home, &["restore", "--skip", "4"]);
+    assert!(restored.contains("4 moments given up unlived. It carries on from leaf 4."), "{restored}");
+    let fed = ok(&home, &["feed"]);
+    assert!(fed.contains("Leaf 4 is spent"), "{fed}");
+    assert!(!fed.contains("lived twice"), "{fed}");
+    assert!(ok(&home, &["verify"]).contains("3  authentic"));
+    let (_, output) = run(&home, &["restore", "--skip", "lots"]);
+    assert_eq!(output.status.code(), Some(2));
+}

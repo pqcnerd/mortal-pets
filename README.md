@@ -1,5 +1,7 @@
 # Mortal Pet
 
+[![ci](https://github.com/pqcnerd/mortal-pets/actions/workflows/ci.yml/badge.svg)](https://github.com/pqcnerd/mortal-pets/actions/workflows/ci.yml)
+
 A Tamagotchi whose life is an LMS key.
 
 An [LMS](https://www.rfc-editor.org/rfc/rfc8554) private key is a tree of one-time signing keys. A tree of
@@ -26,7 +28,7 @@ That counter is the single most annoying thing about deploying LMS for real. Thi
 It needs Rust 1.85 or later and a Unix. It was written on Linux; macOS should work and is untested.
 
 ```console
-$ cargo install --path .
+$ cargo install --git https://github.com/pqcnerd/mortal-pets
 $ mortal-pet hatch Pixel
 $ mortal-pet feed strawberries
 $ mortal-pet walk by the river
@@ -46,6 +48,9 @@ Impatient? `mortal-pet hatch Dot --mayfly` makes a pet with a height-5 key: 32 m
 | `log [--all]` | the public record of signed moments |
 | `verify` | check every signature in the record |
 | `backup [file]`, `restore [file]` | copy the key file out, and put a copy back |
+| `restore --skip <n>` | put a copy back and give up `n` moments, which is the safe way |
+| `publish [file]` | the public key and the record as one file, to give to anyone |
+| `witness <file> [--as name]` | take in a published record: add a stranger's pet, or compare copies |
 | `twin`, `twin <deed>` | what a stranger can forge, and forging it |
 | `export <entry> [dir]` | one moment as raw RFC 8554 bytes, for other verifiers |
 | `list` | every pet there has been |
@@ -137,6 +142,57 @@ There are other ways to get here. Edit `next` downwards in the key file. Copy th
 and care for it on both. Clone the VM it lives on. Or let it die, then restore a backup: it comes back,
 and every moment it has left is one it has already lived.
 
+## The stranger
+
+The twin does not need your machine. Everything it uses is public, and `publish` puts it in one file:
+
+```console
+$ mortal-pet publish
+  Pixel's public key and 194 signed moments:
+  pixel.petlog
+
+  There is nothing secret in it. Anyone can check it with:  mortal-pet witness pixel.petlog
+```
+
+Send that to anyone. On their machine, where no key has ever been:
+
+```console
+$ mortal-pet witness pixel.petlog
+  Pixel is known here now, by its public record. Its key is somewhere else.
+  194 lines new to this copy of the record, 0 already in it.
+
+    183  authentic
+     11  contested, across 5 leaves
+
+  Look closer with:  mortal-pet --pet pixel status | log | verify | twin
+
+$ mortal-pet feed
+  There is no key for Pixel here. Without one, nothing can be signed.
+
+$ mortal-pet twin chewed the sofa
+  ...
+  Forged in 0.4 s with 2^25.7 hashes and no private key.
+```
+
+They cannot feed your pet. They can make it have chewed the sofa.
+
+`witness` is also how reuse gets caught at all. Take the two-machines case: the pet's directory is copied
+to a laptop, key included, and lives a different moment on each. Each machine's record is spotless.
+Every signature in it verifies, every leaf signed once. It is only when somebody holds both records that
+leaf 183 is seen to have signed two things:
+
+```console
+$ mortal-pet witness from-the-laptop.petlog
+  Compared with what was already known of Pixel.
+  1 line new to this copy of the record, 183 already in it.
+
+    183  authentic
+      2  contested, across 1 leaf
+```
+
+A verifier that sees one signature at a time never finds out. Catching reuse takes a log that everyone
+writes to and somebody reads, which is a much bigger thing than a signature scheme.
+
 ## What is going on
 
 ### One-time signatures
@@ -197,6 +253,9 @@ A pet is a directory:
 | `tree.cache` | Public. The Merkle tree, so that signing does not regrow it. |
 | `backups/` | Copies of `life.key`. See above. |
 
+`mortal-pet publish` writes the two public files as one `.petlog`. A pet taken in with `witness` is the
+same directory without a `life.key`.
+
 Signing a moment ([`Pet::live`](src/pet.rs)) goes in this order:
 
 1. Take a lock, so two processes cannot read the same `next`.
@@ -214,16 +273,20 @@ putting an older copy back, because the older copy is a perfectly valid key file
 ### Coming back from a backup without a twin
 
 The safe way to use a stale copy of an LMS key is to skip ahead past anything it could possibly have
-signed since. `life.key` is a text file, so:
+signed since:
 
 ```console
-$ mortal-pet restore
-$ $EDITOR ~/.mortal-pet/pixel/life.key     # change `next: 183` to `next: 200`
+$ mortal-pet restore --skip 20
+  Restored Pixel's key from ~/.mortal-pet/pixel/backups/moment-0183.key
+  20 moments given up unlived. It carries on from leaf 203.
+  If more than 20 were lived since that copy was made, this was not enough.
 ```
 
-The five moments Pixel forgot stay lived once. Twelve more are skipped and never lived at all, which is
-the price of a margin, and nobody can forge anything. Going forward costs moments and nothing else.
-Going back costs the key.
+The five moments Pixel forgot stay lived once. Fifteen more are skipped and never lived at all, which is
+the price of a margin, and nobody can forge anything. The last line of the output is the catch: the key
+cannot know how far ahead is far enough. Whoever restores it has to know, and has to be right.
+
+Going forward costs moments and nothing else. Going back costs the key.
 
 ## If you are deploying LMS or XMSS for real
 
@@ -244,6 +307,11 @@ Going back costs the key.
   and the twin's forgeries alike ([`tests/interop.rs`](tests/interop.rs)).
 - `mortal-pet export <entry>` writes the message, public key and signature as raw bytes, bare LMS and
   wrapped as single-level HSS, for any other verifier you would rather trust.
+- The ordering in "The counter" is tested by violence: [`tests/crash.rs`](tests/crash.rs) kills the program
+  at 120 arbitrary points mid-moment. A typical run loses about 35 moments and reuses no leaf.
+- The record is input from strangers. [`tests/hostile.rs`](tests/hostile.rs) mangles one 1,500 ways and
+  checks that reading it never crashes, never accepts a moment the key did not sign, and never lets a
+  terminal escape sequence through to the screen.
 
 ```console
 $ cargo test
@@ -255,8 +323,9 @@ This is a toy and a teaching aid. It should not hold a key you care about.
 
 - The seed sits in a plain text file. The code makes no attempt at constant-time behaviour or at keeping
   secrets out of swap.
-- "The world" is a file next to the key. If you roll back the whole directory, record included, you have
-  rolled back the world, and no twin appears. Real verifiers do not offer that.
+- "The world" starts out as a file next to the key. If you roll back the whole directory, record
+  included, before publishing it to anyone, you have rolled back the world and no twin appears. Real
+  verifiers do not offer that, and neither does anyone you already sent a `.petlog` to.
 - Timestamps are whatever the clock said, and the twin picks its own.
 - Signing the *same* message with the same leaf twice gives away nothing, because signing here is
   deterministic. It takes two different moments to make a twin.

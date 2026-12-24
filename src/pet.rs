@@ -9,6 +9,10 @@
 //! | `moments.log` | Public. Every signed moment the world has witnessed.              |
 //! | `tree.cache`  | Public. The Merkle tree, kept so signing does not regrow it.      |
 //!
+//! The two public files travel together as one: [`Pet::published`] writes them out
+//! as a single text file, and [`Home::witness`] reads such a file in, on any machine,
+//! with no key anywhere near it.
+//!
 //! `next` is the whole of the pet's memory. The cryptography cannot tell which
 //! leaves have been used; only this number can, and it is only as trustworthy as
 //! the file it sits in. [`Pet::live`] is careful with it. Nothing can make whoever
@@ -30,6 +34,10 @@ const LOCK_FILE: &str = "lock";
 const BACKUP_DIR: &str = "backups";
 
 const MOMENT_TAG: &str = "mortal-pet/1";
+/// Separates the birth certificate from the moments in a published record.
+const RECORD_RULE: &str = "---";
+/// No honest line of the record comes near this. Longer ones are not worth reading.
+const MAX_LINE_LEN: usize = 4096;
 pub const MAX_DEED_LEN: usize = 120;
 pub const MAX_NAME_LEN: usize = 16;
 
@@ -161,7 +169,7 @@ impl Birth {
         )
     }
 
-    fn from_text(text: &str) -> Option<Birth> {
+    pub fn from_text(text: &str) -> Option<Birth> {
         let fields = fields(text);
         if fields.get("mortal-pet-birth")? != "1" {
             return None;
@@ -296,6 +304,58 @@ impl Home {
         }
     }
 
+    /// Take in a published record: somebody's pet, seen from outside.
+    ///
+    /// A pet that is not here yet is added, without a key, under `local_name` or
+    /// its own name. For one that is here already, moments this copy of the
+    /// record has not seen are added to it. Nothing is verified on the way in.
+    /// Two copies of a record that each look fine can disagree once put together,
+    /// and putting them together is the only way anyone finds out.
+    pub fn witness(&self, published: &str, local_name: Option<&str>) -> Result<(Pet, Witnessed)> {
+        let (certificate, moments) = published
+            .split_once(&format!("\n{RECORD_RULE}\n"))
+            .ok_or_else(|| other("that is not a published record"))?;
+        let birth = Birth::from_text(certificate).ok_or_else(|| other("that is not a published record"))?;
+        if clean_name(&birth.name).ok().as_deref() != Some(birth.name.as_str()) {
+            return Err(other("the record's name is not one a pet can have"));
+        }
+        let local = clean_name(local_name.unwrap_or(&birth.name))?;
+        let pet = Pet { dir: self.root.join(slug(&local)) };
+
+        let newcomer = !pet.dir.exists();
+        if newcomer {
+            fs::create_dir_all(&pet.dir).map_err(io_at(&pet.dir))?;
+            write_atomically(&pet.path(MOMENTS_FILE), record_header(&birth.name).as_bytes(), false)?;
+            write_atomically(&pet.path(BIRTH_FILE), birth.to_text().as_bytes(), false)?;
+        } else if pet.birth().map(|here| here.public).ok() != Some(birth.public.clone()) {
+            return Err(other(format!(
+                "{} here is a different pet with a different key; use --as to give this one another name",
+                local
+            )));
+        }
+
+        let _lock = pet.lock()?;
+        let known = pet.moments_text()?;
+        let mut seen: std::collections::HashSet<&str> = known.lines().map(str::trim_end).collect();
+        let mut outcome = Witnessed { newcomer, added: 0, known: 0, skipped: 0 };
+        let mut fresh = String::new();
+        for line in moments.lines().map(str::trim_end) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            } else if line.len() > MAX_LINE_LEN {
+                outcome.skipped += 1;
+            } else if seen.insert(line) {
+                outcome.added += 1;
+                fresh += line;
+                fresh.push('\n');
+            } else {
+                outcome.known += 1;
+            }
+        }
+        pet.append(&fresh)?;
+        Ok((pet, outcome))
+    }
+
     /// Generate a key, grow its tree, and write the pet to disk.
     pub fn hatch(&self, name: &str, lms: Lms, now: u64) -> Result<Pet> {
         let name = clean_name(name)?;
@@ -310,18 +370,34 @@ impl Home {
 
         fs::create_dir_all(&dir).map_err(io_at(&dir))?;
         let pet = Pet { dir };
-        write_atomically(&pet.path(BIRTH_FILE), birth.to_text().as_bytes(), false)?;
         write_atomically(&pet.path(TREE_FILE), &tree.to_bytes(), false)?;
-        let header = format!(
-            "# Everything {} has been seen to do. One moment per line:\n\
-             # time, deed, LMS signature (RFC 8554), separated by tabs.\n\
-             # This file is public. Anyone holding birth.pub can check it.\n",
-            birth.name
-        );
-        write_atomically(&pet.path(MOMENTS_FILE), header.as_bytes(), false)?;
+        write_atomically(&pet.path(MOMENTS_FILE), record_header(&birth.name).as_bytes(), false)?;
         pet.write_key(&key)?;
+        // The birth certificate goes last: a pet exists once it has one.
+        write_atomically(&pet.path(BIRTH_FILE), birth.to_text().as_bytes(), false)?;
         Ok(pet)
     }
+}
+
+fn record_header(name: &str) -> String {
+    format!(
+        "# Everything {name} has been seen to do. One moment per line:\n\
+         # time, deed, LMS signature (RFC 8554), separated by tabs.\n\
+         # This file is public. Anyone holding birth.pub can check it.\n"
+    )
+}
+
+/// What came of taking in a published record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Witnessed {
+    /// The pet was not known here before.
+    pub newcomer: bool,
+    /// Lines this copy of the record did not have.
+    pub added: usize,
+    /// Lines it already had.
+    pub known: usize,
+    /// Lines too long to be moments.
+    pub skipped: usize,
 }
 
 /// What came of living a moment.
@@ -434,10 +510,40 @@ impl Pet {
     /// This needs no key and checks nothing. The record is the world's memory, and
     /// the world writes down whatever it is shown. Checking is for readers.
     pub fn witness(&self, moment: &Moment, sig: &Signature) -> Result<()> {
+        self.append(&moment.to_line(sig))
+    }
+
+    /// Append whole lines to the record and force them to stable storage.
+    fn append(&self, lines: &str) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        if lines.is_empty() {
+            return Ok(());
+        }
         let path = self.moments_path();
-        let mut file = OpenOptions::new().append(true).create(true).open(&path).map_err(io_at(&path))?;
-        file.write_all(moment.to_line(sig).as_bytes()).map_err(io_at(&path))?;
+        let mut file =
+            OpenOptions::new().read(true).append(true).create(true).open(&path).map_err(io_at(&path))?;
+        // A crash can leave the last line cut short. Start on a fresh one, so the
+        // damage stays in the line that was already lost.
+        let mut last = [b'\n'];
+        if file.seek(SeekFrom::End(-1)).is_ok() {
+            file.read_exact(&mut last).map_err(io_at(&path))?;
+        }
+        let lines = if last == [b'\n'] { lines.to_string() } else { format!("\n{lines}") };
+        file.write_all(lines.as_bytes()).map_err(io_at(&path))?;
         file.sync_all().map_err(io_at(&path))
+    }
+
+    /// The public half of the pet as one piece of text: the birth certificate, a
+    /// rule, and every line of the record. There is nothing secret in it.
+    pub fn published(&self) -> Result<String> {
+        let mut out = self.birth()?.to_text();
+        out += RECORD_RULE;
+        out.push('\n');
+        for line in self.moments_text()?.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            out += line;
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     pub fn moments_text(&self) -> Result<String> {
@@ -487,6 +593,15 @@ impl Pet {
     /// This does exactly what it says and nothing more. In particular it does not
     /// ask how many moments have been lived since the copy was made.
     pub fn restore(&self, from: Option<&Path>) -> Result<(PathBuf, u32)> {
+        self.restore_skipping(from, 0)
+    }
+
+    /// Put a copy of the key file back, and move `next` forward by `skip` first.
+    ///
+    /// This is how a stale copy of a stateful key is meant to be used: give up
+    /// more leaves than could possibly have been signed since the copy was made.
+    /// The key cannot know how many that is. Whoever restores it has to.
+    pub fn restore_skipping(&self, from: Option<&Path>, skip: u32) -> Result<(PathBuf, u32)> {
         let _lock = self.lock()?;
         let from = match from {
             Some(from) => from.to_path_buf(),
@@ -499,7 +614,16 @@ impl Pet {
         if key.id != birth.public.id {
             return Err(other(format!("that key is not {}'s", birth.name)));
         }
-        write_atomically(&self.key_path(), text.as_bytes(), true)?;
+        if skip == 0 {
+            write_atomically(&self.key_path(), text.as_bytes(), true)?;
+            return Ok((from, key.next));
+        }
+        let mut key = key;
+        key.next = key.next.saturating_add(skip).min(key.lms.leaves());
+        if key.next == key.lms.leaves() {
+            key.seed = None;
+        }
+        self.write_key(&key)?;
         Ok((from, key.next))
     }
 
@@ -531,7 +655,24 @@ impl Pet {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(Error::Io(path, io::Error::last_os_error()));
         }
+        self.sweep();
         Ok(file)
+    }
+
+    /// Remove half-written files left by a process that died. Only called with
+    /// the lock held, when nobody else can be in the middle of writing one.
+    fn sweep(&self) {
+        let Ok(listing) = fs::read_dir(&self.dir) else { return };
+        for entry in listing.filter_map(|entry| entry.ok()) {
+            let name = entry.file_name();
+            let leftover = name
+                .to_str()
+                .and_then(|name| name.rsplit_once(".tmp"))
+                .is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+            if leftover {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     #[cfg(not(unix))]
