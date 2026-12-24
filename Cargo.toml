@@ -1,0 +1,29 @@
+[package]
+name = "mortal-pet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A Tamagotchi whose life is an LMS key: 1,024 one-time signatures, then it dies."
+license = "MIT"
+readme = "README.md"
+keywords = ["lms", "hash-based-signatures", "post-quantum", "tamagotchi", "rfc8554"]
+categories = ["command-line-utilities", "cryptography", "games"]
+
+[dependencies]
+getrandom = "0.3"
+libc = "0.2"
+sha2 = "0.10"
+
+[dev-dependencies]
+hbs-lms = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# The tests grow Merkle trees and grind hashes; unoptimised SHA-256 makes that crawl.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
